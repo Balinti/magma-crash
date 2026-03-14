@@ -1,0 +1,973 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Magma Crash - Free HTML5 Game</title>
+  <meta name="description" content="Play Magma Crash - Dodge multiplying magma bombs by bouncing a ball through a volatile volcanic landscape.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#1a0800">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Magma Crash - Free HTML5 Game">
+  <meta property="og:description" content="Play Magma Crash - Dodge multiplying magma bombs by bouncing a ball through a volatile volcanic landscape.">
+  <meta property="og:url" content="https://balinti.github.io/magma-crash/">
+  <meta property="og:image" content="https://balinti.github.io/magma-crash/preview.png">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0d0400;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: flex-start;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      overflow-x: hidden;
+      touch-action: none;
+    }
+    #game-wrap {
+      position: relative;
+      width: min(420px, 100vw);
+      height: min(750px, 100vh);
+      flex-shrink: 0;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+    #how-to-play {
+      width: min(420px, 100vw);
+      padding: 14px 18px 24px;
+      color: #a06040;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    #how-to-play h2 { font-size: 15px; color: #e07030; margin-bottom: 6px; }
+    #how-to-play ul { padding-left: 18px; }
+    #how-to-play li { margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="c"></canvas>
+</div>
+<div id="how-to-play">
+  <h2>How to Play Magma Crash</h2>
+  <ul>
+    <li>Tap or press Space/Enter to swap your ball between the left and right walls.</li>
+    <li>Dodge magma pulse beams fired by volcanic vents across the corridor.</li>
+    <li>Time a swap right after a vent fires for a <strong>Hot Pass</strong> bonus.</li>
+    <li>Build your Heat Streak to boost your score multiplier.</li>
+    <li>Watch for warning rings — they telegraph incoming blasts. Double rings mean double blasts!</li>
+    <li>A cyan/purple ring means a feint — the vent will cancel and fire again later.</li>
+  </ul>
+</div>
+
+<script>
+(function(){
+'use strict';
+
+// ── Constants ─────────────────────────────────────────────────────────────────
+const STORAGE_KEY = 'magmaCrash_best';
+const W_CSS = 420, H_CSS = 750;
+const CORRIDOR_PAD = 34, LANE_INSET = 14;
+const PLAYER_R = 10;
+const PLAYER_Y_FRAC = 0.72;
+const SWAP_DUR = 0.18, ARC_H = 46;
+const PULSE_HALF = 9; // half thickness of pulse capsule
+const SCROLL_BASE = 220, SCROLL_MAX = 420, SCROLL_K = 3.2;
+const TEL_BASE = 0.70, TEL_MIN = 0.38, TEL_K = 0.0065;
+const SPAWN_BASE = 240, SPAWN_MIN = 150, SPAWN_K = 1.2;
+const DOUBLE_CHANCE_START = 25, DOUBLE_MAX = 0.22;
+const FEINT_CHANCE_START = 45, FEINT_MAX = 0.10;
+const HOT_PASS_WINDOW = 0.22, HOT_PASS_Y_RANGE = 34;
+const STREAK_DECAY_AFTER = 2.4, STREAK_DECAY_RESET = 1.8;
+const SLOWMO_RATE = 0.92, SLOWMO_DUR = 0.12;
+const HEAT_FLARE_DUR = 0.45;
+const SHAKE_DEATH_AMP = 12, SHAKE_VENT_AMP = 2.5;
+const MAX_VENTS = 8, MAX_PULSES = 4;
+const NEAR_MISS_MARGIN = 8;
+const EMBER_COUNT = 18;
+
+// ── Canvas setup ──────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const wrap = document.getElementById('game-wrap');
+
+let W, H, dpr;
+function resize() {
+  const r = wrap.getBoundingClientRect();
+  W = r.width; H = r.height;
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+resize();
+window.addEventListener('resize', () => { resize(); });
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const easeOutCubic = t => 1 - (1-t)**3;
+const easeInOutQuad = t => t < 0.5 ? 2*t*t : 1 - (-2*t+2)**2/2;
+function rng(lo, hi) { return lo + Math.random() * (hi - lo); }
+
+function getBest() {
+  try { return parseInt(localStorage.getItem(STORAGE_KEY)) || 0; } catch(e) { return 0; }
+}
+function saveBest(v) {
+  try { localStorage.setItem(STORAGE_KEY, v); } catch(e) {}
+}
+
+// ── Particle pool ─────────────────────────────────────────────────────────────
+const PARTICLE_POOL = 300;
+const particles = [];
+for (let i = 0; i < PARTICLE_POOL; i++) {
+  particles.push({ active: false, x:0, y:0, vx:0, vy:0, life:0, maxLife:1,
+    r:2, hue:30, sat:100, lum:60, alpha:1, gravity:0 });
+}
+function spawnParticle(x, y, vx, vy, life, r, hue, sat, lum, gravity=0) {
+  for (let p of particles) {
+    if (!p.active) {
+      p.active=true; p.x=x; p.y=y; p.vx=vx; p.vy=vy;
+      p.life=life; p.maxLife=life; p.r=r;
+      p.hue=hue; p.sat=sat; p.lum=lum; p.alpha=1; p.gravity=gravity;
+      return;
+    }
+  }
+}
+function spawnSparks(x, y, count, hue) {
+  for (let i = 0; i < count; i++) {
+    const a = rng(0, Math.PI*2), spd = rng(60, 220);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd,
+      rng(0.25, 0.55), rng(1.5, 4), hue, 100, rng(55,80), 200);
+  }
+}
+function spawnShatter(x, y) {
+  for (let i = 0; i < 28; i++) {
+    const a = rng(0, Math.PI*2), spd = rng(40, 300);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd,
+      rng(0.4, 0.9), rng(2, 6), rng(10,40), 100, rng(50,90), 350);
+  }
+}
+function spawnHeatFlare(x, y) {
+  for (let i = 0; i < 14; i++) {
+    const a = rng(-Math.PI*0.8, -Math.PI*0.2), spd = rng(50, 180);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd,
+      rng(0.3, 0.6), rng(2, 5), rng(20,50), 100, rng(60,90), -100);
+  }
+}
+function spawnSizzle(x, y) {
+  for (let i = 0; i < 5; i++) {
+    const a = rng(0, Math.PI*2), spd = rng(20, 80);
+    spawnParticle(x, y, Math.cos(a)*spd, Math.sin(a)*spd,
+      rng(0.15, 0.3), rng(1, 2.5), rng(170,220), 80, rng(55,75), 0);
+  }
+}
+function updateParticles(dt) {
+  for (let p of particles) {
+    if (!p.active) continue;
+    p.life -= dt;
+    if (p.life <= 0) { p.active = false; continue; }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += p.gravity * dt;
+    p.alpha = p.life / p.maxLife;
+  }
+}
+function drawParticles() {
+  for (let p of particles) {
+    if (!p.active) continue;
+    ctx.save();
+    ctx.globalAlpha = p.alpha * 0.9;
+    ctx.fillStyle = `hsl(${p.hue},${p.sat}%,${p.lum}%)`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.alpha + 0.5, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ── Ember background particles ────────────────────────────────────────────────
+const embers = [];
+function initEmbers() {
+  embers.length = 0;
+  for (let i = 0; i < EMBER_COUNT; i++) {
+    embers.push({
+      x: rng(0, W), y: rng(0, H),
+      vy: rng(-18, -8), vx: rng(-6, 6),
+      r: rng(0.8, 2.2), alpha: rng(0.05, 0.2),
+      hue: rng(15, 50)
+    });
+  }
+}
+function updateEmbers(dt) {
+  for (let e of embers) {
+    e.y += e.vy * dt;
+    e.x += e.vx * dt;
+    if (e.y < -5) { e.y = H + 5; e.x = rng(0, W); }
+    if (e.x < 0) e.x = W;
+    if (e.x > W) e.x = 0;
+  }
+}
+function drawEmbers() {
+  for (let e of embers) {
+    ctx.save();
+    ctx.globalAlpha = e.alpha;
+    ctx.fillStyle = `hsl(${e.hue},100%,70%)`;
+    ctx.beginPath();
+    ctx.arc(e.x, e.y, e.r, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let best = getBest();
+
+// Player
+let pSide = 0; // 0 = left, 1 = right
+let pSwapping = false, swapT = 0, swapFrom = 0;
+let pX, pY;
+let playerHue = 30;
+
+// World
+let tRun = 0, distance = 0, score = 0;
+let scrollSpeed = SCROLL_BASE;
+let nextSpawnDist = 80;
+let vents = [], pulses = [];
+let hueShift = 0;
+
+// Scoring
+let streak = 0, safeTimer = 0;
+let scorePopups = []; // {x, y, text, life, maxLife, vy}
+
+// Timing/effects
+let slowmoTimer = 0;
+let shakeAmp = 0, shakeDur = 0, shakeX = 0, shakeY = 0;
+let heatFlareTimer = 0;
+let flashAlpha = 0;
+let overlayAlpha = 0; // for start/gameover fade
+let afterimages = []; // {x, y, alpha}
+
+// ── Geometry helpers ──────────────────────────────────────────────────────────
+function getRailX(side) { return side === 0 ? CORRIDOR_PAD : W - CORRIDOR_PAD; }
+function getLaneX(side) { return side === 0 ? CORRIDOR_PAD + LANE_INSET : W - CORRIDOR_PAD - LANE_INSET; }
+function getPlayerAnchorY() { return H * PLAYER_Y_FRAC; }
+
+// ── Vent factory ──────────────────────────────────────────────────────────────
+let ventIdCounter = 0;
+function createVent(side, y, telegraph, isDouble, isFeint) {
+  return {
+    id: ventIdCounter++,
+    side, // 0 left, 1 right
+    y,
+    telegraph,
+    phase: 'charging', // 'charging' | 'feint_cancel' | 'fired' | 'done'
+    chargeT: 0, // 0..1
+    feintT: 0,
+    feintDelay: 0,
+    isDouble, isFeint,
+    secondFired: false,
+    secondDelay: 0,
+    scored: false, // vent-pass score
+    hotChecked: false,
+    firedTime: -999, // game time when first fired
+  };
+}
+function spawnVentsForDistance(dist) {
+  if (vents.length >= MAX_VENTS) return;
+  const telegraph = clamp(TEL_BASE - TEL_K * tRun, TEL_MIN, TEL_BASE);
+  const isDouble = tRun > DOUBLE_CHANCE_START && Math.random() < clamp((tRun - DOUBLE_CHANCE_START) / 100 * DOUBLE_MAX / 0.07, 0, DOUBLE_MAX);
+  const isFeint = tRun > FEINT_CHANCE_START && !isDouble && Math.random() < clamp((tRun - FEINT_CHANCE_START) / 100 * FEINT_MAX / 0.05, 0, FEINT_MAX);
+  // Pattern selection
+  const side = pickVentSide();
+  const vent = createVent(side, -30, telegraph, isDouble, isFeint);
+  if (isFeint) {
+    vent.feintDelay = rng(0.25, 0.45);
+  }
+  if (isDouble) {
+    vent.secondDelay = rng(0.18, 0.32);
+  }
+  vents.push(vent);
+}
+
+let lastVentSide = -1;
+let patternCounter = 0;
+function pickVentSide() {
+  // Early: strict alternation; later: mix patterns
+  if (tRun < 15) {
+    lastVentSide = 1 - (lastVentSide === -1 ? 1 : lastVentSide);
+    return lastVentSide;
+  }
+  patternCounter++;
+  // AAB / BBA at moderate speed
+  if (tRun < 35) {
+    if (patternCounter % 3 === 2) {
+      lastVentSide = 1 - lastVentSide;
+    }
+    return lastVentSide;
+  }
+  // Mix
+  const r = Math.random();
+  if (r < 0.5) { lastVentSide = 1 - lastVentSide; return lastVentSide; }
+  if (r < 0.75) { return lastVentSide; } // same side
+  // sync pair (opposite side but two vents close in time — handled via second vent spawn)
+  lastVentSide = 1 - lastVentSide;
+  return lastVentSide;
+}
+
+// ── Pulse factory ─────────────────────────────────────────────────────────────
+function createPulse(side, y) {
+  return {
+    side, y,
+    life: 0.55, // seconds to live after spawning
+    hue: rng(10, 40),
+  };
+}
+
+// ── Collision: circle vs horizontal capsule ────────────────────────────────────
+function circleVsCapsule(cx, cy, cr, py, halfThick) {
+  // Capsule from (CORRIDOR_PAD, py) to (W - CORRIDOR_PAD, py), half-thickness halfThick
+  const closestX = clamp(cx, CORRIDOR_PAD, W - CORRIDOR_PAD);
+  const closestY = py;
+  const dx = cx - closestX, dy = cy - closestY;
+  return dx*dx + dy*dy <= (cr + halfThick) * (cr + halfThick);
+}
+function circleVsCapsuleDist(cx, cy, py) {
+  const closestX = clamp(cx, CORRIDOR_PAD, W - CORRIDOR_PAD);
+  const dx = cx - closestX, dy = cy - py;
+  return Math.sqrt(dx*dx + dy*dy);
+}
+
+// ── Input ─────────────────────────────────────────────────────────────────────
+function handleInput() {
+  if (state === 'start') { startGame(); return; }
+  if (state === 'gameover') { startGame(); return; }
+  if (state === 'playing') { doSwap(); }
+}
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); handleInput(); });
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); handleInput(); }
+});
+
+// ── Game lifecycle ────────────────────────────────────────────────────────────
+function startGame() {
+  state = 'playing';
+  tRun = 0; distance = 0; score = 0;
+  streak = 0; safeTimer = 0;
+  scrollSpeed = SCROLL_BASE;
+  nextSpawnDist = 80;
+  vents.length = 0; pulses.length = 0;
+  for (let p of particles) p.active = false;
+  scorePopups.length = 0;
+  afterimages.length = 0;
+  pSide = 0; pSwapping = false; swapT = 0; swapFrom = 0;
+  pX = getLaneX(pSide);
+  pY = getPlayerAnchorY();
+  hueShift = 0; slowmoTimer = 0;
+  shakeAmp = 0; shakeDur = 0;
+  heatFlareTimer = 0; flashAlpha = 0;
+  overlayAlpha = 0;
+  lastVentSide = -1; patternCounter = 0;
+  initEmbers();
+}
+
+function endGame() {
+  state = 'gameover';
+  if (score > best) { best = score; saveBest(best); }
+  shakeAmp = SHAKE_DEATH_AMP; shakeDur = 0.55;
+  flashAlpha = 1;
+  spawnShatter(pX, pY);
+  overlayAlpha = 0;
+}
+
+function doSwap() {
+  if (pSwapping) return; // mid-swap ignore
+  swapFrom = pSide;
+  pSide = 1 - pSide;
+  pSwapping = true;
+  swapT = 0;
+  // Spawn sparks at old wall
+  const wx = getRailX(swapFrom);
+  spawnSparks(wx, pY, 8, playerHue);
+  // Push afterimage
+  afterimages.push({ x: pX, y: pY, alpha: 0.65, hue: playerHue });
+}
+
+// ── Update ────────────────────────────────────────────────────────────────────
+function update(dt) {
+  if (state !== 'playing') return;
+
+  // Slow-mo modifier
+  let dtScale = 1;
+  if (slowmoTimer > 0) {
+    slowmoTimer -= dt;
+    dtScale = SLOWMO_RATE;
+  }
+  const dts = dt * dtScale;
+
+  // Time / difficulty
+  tRun += dts;
+  scrollSpeed = clamp(SCROLL_BASE + SCROLL_K * tRun, SCROLL_BASE, SCROLL_MAX);
+  distance += scrollSpeed * dts;
+
+  // Hue shift
+  hueShift = (hueShift + 12 * dts) % 360;
+  playerHue = (30 + hueShift * 0.4) % 360;
+
+  // Player swap animation
+  const anchorY = getPlayerAnchorY();
+  if (pSwapping) {
+    swapT += dts / SWAP_DUR;
+    if (swapT >= 1) {
+      swapT = 1;
+      pSwapping = false;
+      const wx = getRailX(pSide);
+      spawnSparks(wx, anchorY, 6, playerHue);
+    }
+    const u = clamp(swapT, 0, 1);
+    const eu = easeOutCubic(u);
+    pX = lerp(getLaneX(swapFrom), getLaneX(pSide), eu);
+    pY = anchorY - Math.sin(Math.PI * u) * ARC_H;
+  } else {
+    pX = getLaneX(pSide);
+    pY = anchorY;
+  }
+
+  // Afterimages decay
+  for (let i = afterimages.length - 1; i >= 0; i--) {
+    afterimages[i].alpha -= dts * 7;
+    afterimages[i].y += scrollSpeed * dts * 0.08;
+    if (afterimages[i].alpha <= 0) afterimages.splice(i, 1);
+  }
+
+  // Spawn vents
+  if (distance >= nextSpawnDist) {
+    nextSpawnDist = distance + clamp(SPAWN_BASE - SPAWN_K * tRun, SPAWN_MIN, SPAWN_BASE);
+    spawnVentsForDistance(distance);
+  }
+
+  // Update vents
+  for (let i = vents.length - 1; i >= 0; i--) {
+    const v = vents[i];
+    v.y += scrollSpeed * dts;
+
+    if (v.phase === 'charging') {
+      v.chargeT += dts / v.telegraph;
+      if (v.chargeT >= 1) {
+        if (v.isFeint && !v.feintApplied) {
+          // start feint cancel
+          v.phase = 'feint_cancel';
+          v.feintApplied = true;
+          v.feintT = 0;
+          v.chargeT = 1;
+        } else {
+          // FIRE
+          v.phase = 'fired';
+          v.firedTime = tRun;
+          if (pulses.length < MAX_PULSES) {
+            pulses.push(createPulse(v.side, v.y));
+          }
+          // Vent fire shake
+          shakeAmp = Math.max(shakeAmp, SHAKE_VENT_AMP);
+          shakeDur = Math.max(shakeDur, 0.12);
+        }
+      }
+    } else if (v.phase === 'feint_cancel') {
+      v.feintT += dts;
+      if (v.feintT >= v.feintDelay) {
+        // Now actually fire after feint
+        v.phase = 'fired';
+        v.firedTime = tRun;
+        if (pulses.length < MAX_PULSES) {
+          pulses.push(createPulse(v.side, v.y));
+        }
+        shakeAmp = Math.max(shakeAmp, SHAKE_VENT_AMP);
+        shakeDur = Math.max(shakeDur, 0.12);
+      }
+    } else if (v.phase === 'fired') {
+      // Double blast second shot
+      if (v.isDouble && !v.secondFired) {
+        v.secondDelay -= dts;
+        if (v.secondDelay <= 0) {
+          v.secondFired = true;
+          if (pulses.length < MAX_PULSES) {
+            pulses.push(createPulse(v.side, v.y));
+          }
+        }
+      }
+    }
+
+    // Vent-pass score
+    if (!v.scored && v.y > anchorY + 40) {
+      v.scored = true;
+      score += 25;
+      scorePopups.push({ x: W/2, y: anchorY - 20, text: '+25', life: 0.8, maxLife: 0.8, vy: -55, hue: 60 });
+    }
+
+    // Hot Pass check
+    if (!v.hotChecked && v.phase === 'fired') {
+      const timeSinceFire = tRun - v.firedTime;
+      if (timeSinceFire >= 0 && timeSinceFire <= HOT_PASS_WINDOW) {
+        if (Math.abs(v.y - anchorY) <= HOT_PASS_Y_RANGE) {
+          v.hotChecked = true;
+          const mult = 1 + Math.min(streak, 10) * 0.15;
+          const pts = Math.floor(60 * mult);
+          score += pts;
+          streak++;
+          safeTimer = 0;
+          slowmoTimer = SLOWMO_DUR;
+          heatFlareTimer = HEAT_FLARE_DUR;
+          spawnHeatFlare(pX, pY);
+          scorePopups.push({
+            x: pX, y: pY - 30, text: `🔥+${pts}`, life: 1.0, maxLife: 1.0, vy: -70, hue: 30
+          });
+        }
+      } else if (timeSinceFire > HOT_PASS_WINDOW) {
+        v.hotChecked = true;
+      }
+    }
+
+    // Remove offscreen vents
+    if (v.y > H + 60) { vents.splice(i, 1); }
+  }
+
+  // Streak decay
+  safeTimer += dts;
+  if (safeTimer >= STREAK_DECAY_AFTER && streak > 0) {
+    streak = Math.max(0, streak - 1);
+    safeTimer = STREAK_DECAY_RESET;
+  }
+
+  // Update pulses
+  for (let i = pulses.length - 1; i >= 0; i--) {
+    const pu = pulses[i];
+    pu.y += scrollSpeed * dts;
+    pu.life -= dts;
+
+    // Collision
+    const dist = circleVsCapsuleDist(pX, pY, pu.y);
+    if (dist <= PLAYER_R + PULSE_HALF) {
+      endGame();
+      return;
+    }
+    // Near-miss
+    if (dist <= PLAYER_R + PULSE_HALF + NEAR_MISS_MARGIN && !pu.nearMissed) {
+      pu.nearMissed = true;
+      spawnSizzle(pX, pY);
+      slowmoTimer = Math.max(slowmoTimer, 0.06);
+    }
+
+    if (pu.life <= 0 || pu.y > H + 20) { pulses.splice(i, 1); }
+  }
+
+  // Distance score
+  score = Math.max(score, Math.floor(distance / 10));
+
+  // Score popups
+  for (let i = scorePopups.length - 1; i >= 0; i--) {
+    const sp = scorePopups[i];
+    sp.life -= dts;
+    sp.y += sp.vy * dts;
+    if (sp.life <= 0) scorePopups.splice(i, 1);
+  }
+
+  // Shake
+  if (shakeDur > 0) {
+    shakeDur -= dts;
+    const decay = shakeDur > 0 ? shakeDur / 0.55 : 0;
+    shakeX = (Math.random()*2-1) * shakeAmp * decay;
+    shakeY = (Math.random()*2-1) * shakeAmp * decay;
+    if (shakeDur <= 0) { shakeX = 0; shakeY = 0; shakeAmp = 0; }
+  }
+
+  // Flash decay
+  if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - dts * 5);
+
+  // Heat flare decay
+  if (heatFlareTimer > 0) heatFlareTimer -= dts;
+
+  // Particles & embers
+  updateParticles(dts);
+  updateEmbers(dts);
+}
+
+// ── Draw ──────────────────────────────────────────────────────────────────────
+function draw() {
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
+  // Background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#120400');
+  bg.addColorStop(0.5, '#1e0800');
+  bg.addColorStop(1, '#2a0c00');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Draw embers
+  drawEmbers();
+
+  // Rails
+  ctx.save();
+  ctx.strokeStyle = `hsl(${20 + hueShift*0.3},80%,35%)`;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 12]);
+  ctx.beginPath();
+  ctx.moveTo(CORRIDOR_PAD, 0); ctx.lineTo(CORRIDOR_PAD, H);
+  ctx.moveTo(W - CORRIDOR_PAD, 0); ctx.lineTo(W - CORRIDOR_PAD, H);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // Corridor glow
+  const cg = ctx.createLinearGradient(CORRIDOR_PAD, 0, W - CORRIDOR_PAD, 0);
+  cg.addColorStop(0, 'rgba(255,80,0,0.04)');
+  cg.addColorStop(0.5, 'rgba(255,40,0,0.01)');
+  cg.addColorStop(1, 'rgba(255,80,0,0.04)');
+  ctx.fillStyle = cg;
+  ctx.fillRect(CORRIDOR_PAD, 0, W - 2*CORRIDOR_PAD, H);
+
+  // Vents
+  for (const v of vents) {
+    drawVent(v);
+  }
+
+  // Pulses
+  for (const pu of pulses) {
+    drawPulse(pu);
+  }
+
+  // Afterimages
+  for (const ai of afterimages) {
+    ctx.save();
+    ctx.globalAlpha = ai.alpha * 0.5;
+    ctx.fillStyle = `hsl(${ai.hue},100%,65%)`;
+    ctx.beginPath();
+    ctx.arc(ai.x, ai.y, PLAYER_R * 0.8, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Particles
+  drawParticles();
+
+  // Player
+  if (state === 'playing' || state === 'gameover') {
+    drawPlayer();
+  }
+
+  // Heat flare overlay
+  if (heatFlareTimer > 0 && state === 'playing') {
+    const t = heatFlareTimer / HEAT_FLARE_DUR;
+    ctx.save();
+    const grad = ctx.createRadialGradient(pX, pY, 0, pX, pY, 60 * t);
+    grad.addColorStop(0, `rgba(255,150,0,${0.35 * t})`);
+    grad.addColorStop(1, 'rgba(255,50,0,0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(pX, pY, 60 * t, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Score popups
+  for (const sp of scorePopups) {
+    const t = sp.life / sp.maxLife;
+    ctx.save();
+    ctx.globalAlpha = t;
+    ctx.font = `bold ${14 + (1-t)*6}px sans-serif`;
+    ctx.fillStyle = `hsl(${sp.hue},100%,75%)`;
+    ctx.textAlign = 'center';
+    ctx.fillText(sp.text, sp.x, sp.y);
+    ctx.restore();
+  }
+
+  // HUD
+  drawHUD();
+
+  // Flash
+  if (flashAlpha > 0) {
+    ctx.save();
+    ctx.globalAlpha = flashAlpha * 0.7;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // State overlays
+  if (state === 'start') drawStartScreen();
+  if (state === 'gameover') drawGameoverScreen();
+
+  ctx.restore(); // shake restore
+}
+
+function drawVent(v) {
+  const x = v.side === 0 ? CORRIDOR_PAD : W - CORRIDOR_PAD;
+  const r = 13;
+
+  // Outer ring bg
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,80,0,0.25)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(x, v.y, r, 0, Math.PI*2);
+  ctx.stroke();
+
+  // Progress ring
+  let ringHue = 20;
+  let ringAlpha = 0.9;
+  if (v.phase === 'feint_cancel') {
+    // Feint: shift to cool color
+    ringHue = 190 + v.feintT * 60;
+    ringAlpha = 0.7 + Math.sin(v.feintT * 20) * 0.2;
+  } else if (v.phase === 'fired' || v.phase === 'done') {
+    ringHue = v.isDouble ? 50 : 20;
+  }
+
+  const progress = clamp(v.chargeT, 0, 1);
+  const flash = progress > 0.8 ? 0.5 + Math.sin(tRun * 30) * 0.5 : 0;
+  const lum = 55 + flash * 35;
+
+  ctx.strokeStyle = `hsl(${ringHue},100%,${lum}%)`;
+  ctx.lineWidth = v.isDouble ? 5 : 3;
+  ctx.globalAlpha = ringAlpha;
+  ctx.beginPath();
+  ctx.arc(x, v.y, r, -Math.PI/2, -Math.PI/2 + progress * Math.PI*2);
+  ctx.stroke();
+
+  // Core glow
+  const coreAlpha = 0.3 + progress * 0.5;
+  ctx.globalAlpha = coreAlpha;
+  const cg = ctx.createRadialGradient(x, v.y, 0, x, v.y, r * 0.7);
+  cg.addColorStop(0, `hsl(${ringHue+20},100%,90%)`);
+  cg.addColorStop(1, `hsla(${ringHue},100%,50%,0)`);
+  ctx.fillStyle = cg;
+  ctx.beginPath();
+  ctx.arc(x, v.y, r * 0.7, 0, Math.PI*2);
+  ctx.fill();
+
+  // Double indicator
+  if (v.isDouble) {
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = '#ffcc00';
+    ctx.font = 'bold 9px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('×2', x, v.y);
+  }
+
+  // Feint indicator
+  if (v.phase === 'feint_cancel') {
+    ctx.globalAlpha = 0.85;
+    ctx.fillStyle = `hsl(${ringHue},80%,80%)`;
+    ctx.font = 'bold 8px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('≠', x, v.y);
+  }
+
+  ctx.restore();
+}
+
+function drawPulse(pu) {
+  const y = pu.y;
+  const x1 = CORRIDOR_PAD, x2 = W - CORRIDOR_PAD;
+  const cx = (x1 + x2) / 2;
+  const t = pu.life / 0.55;
+
+  ctx.save();
+  ctx.globalAlpha = Math.min(t * 2, 1) * 0.9;
+
+  // Outer glow
+  const gl = ctx.createLinearGradient(x1, y-PULSE_HALF*2.5, x1, y+PULSE_HALF*2.5);
+  gl.addColorStop(0, 'rgba(255,80,0,0)');
+  gl.addColorStop(0.5, `rgba(255,120,0,${0.3 * t})`);
+  gl.addColorStop(1, 'rgba(255,80,0,0)');
+  ctx.fillStyle = gl;
+  ctx.fillRect(x1, y - PULSE_HALF*2.5, x2-x1, PULSE_HALF*5);
+
+  // Core capsule
+  const grad = ctx.createLinearGradient(0, y - PULSE_HALF, 0, y + PULSE_HALF);
+  grad.addColorStop(0, `hsl(${pu.hue+20},100%,90%)`);
+  grad.addColorStop(0.5, `hsl(${pu.hue},100%,70%)`);
+  grad.addColorStop(1, `hsl(${pu.hue},100%,45%)`);
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  // capsule shape
+  ctx.arc(x1 + PULSE_HALF, y, PULSE_HALF, Math.PI*0.5, Math.PI*1.5);
+  ctx.arc(x2 - PULSE_HALF, y, PULSE_HALF, -Math.PI*0.5, Math.PI*0.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bright center line
+  ctx.globalAlpha *= 0.8;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(x1 + PULSE_HALF, y);
+  ctx.lineTo(x2 - PULSE_HALF, y);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawPlayer() {
+  if (state === 'gameover' && flashAlpha > 0.5) return;
+  const r = PLAYER_R;
+  ctx.save();
+
+  // Outer glow
+  const glow = ctx.createRadialGradient(pX, pY, 0, pX, pY, r * 2.8);
+  glow.addColorStop(0, `hsla(${playerHue},100%,80%,0.45)`);
+  glow.addColorStop(1, `hsla(${playerHue},100%,50%,0)`);
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(pX, pY, r * 2.8, 0, Math.PI*2);
+  ctx.fill();
+
+  // Core
+  const core = ctx.createRadialGradient(pX - r*0.3, pY - r*0.3, 0, pX, pY, r);
+  core.addColorStop(0, `hsl(${playerHue+30},100%,95%)`);
+  core.addColorStop(0.5, `hsl(${playerHue},100%,70%)`);
+  core.addColorStop(1, `hsl(${playerHue-10},100%,45%)`);
+  ctx.fillStyle = core;
+  ctx.beginPath();
+  ctx.arc(pX, pY, r, 0, Math.PI*2);
+  ctx.fill();
+
+  // Rim
+  ctx.strokeStyle = `hsl(${playerHue+20},100%,90%)`;
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawHUD() {
+  if (state !== 'playing' && state !== 'gameover') return;
+  ctx.save();
+  ctx.font = 'bold 18px monospace';
+  ctx.textBaseline = 'top';
+
+  // Score
+  ctx.fillStyle = '#fff';
+  ctx.textAlign = 'left';
+  ctx.fillText(score, 12, 12);
+
+  // Best
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(255,180,80,0.85)';
+  ctx.fillText(`Best: ${best}`, W - 12, 12);
+
+  // Streak
+  if (streak > 0) {
+    const sx = W / 2;
+    ctx.textAlign = 'center';
+    const mult = (1 + Math.min(streak, 10) * 0.15).toFixed(2);
+    ctx.fillStyle = `hsl(${30 + streak*8},100%,70%)`;
+    ctx.font = `bold ${13 + Math.min(streak,5)}px monospace`;
+    ctx.fillText(`🔥×${mult} streak ${streak}`, sx, 14);
+  }
+
+  ctx.restore();
+}
+
+function drawStartScreen() {
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,2,0,0.72)';
+  ctx.fillRect(0, 0, W, H);
+
+  // Title glow
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.shadowColor = 'rgba(255,80,0,0.8)';
+  ctx.shadowBlur = 24;
+  ctx.font = 'bold 44px sans-serif';
+  ctx.fillStyle = '#ff6020';
+  ctx.fillText('MAGMA', W/2, H/2 - 70);
+  ctx.fillStyle = '#ffaa30';
+  ctx.fillText('CRASH', W/2, H/2 - 20);
+
+  ctx.shadowBlur = 0;
+  ctx.font = '16px sans-serif';
+  ctx.fillStyle = 'rgba(255,200,100,0.9)';
+  ctx.fillText('Dodge the magma pulses!', W/2, H/2 + 30);
+
+  const blink = Math.sin(Date.now() * 0.004) * 0.4 + 0.6;
+  ctx.globalAlpha = blink;
+  ctx.font = 'bold 18px sans-serif';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('TAP TO START', W/2, H/2 + 80);
+
+  ctx.globalAlpha = 1;
+  ctx.font = '12px sans-serif';
+  ctx.fillStyle = 'rgba(200,120,60,0.75)';
+  ctx.fillText(`Best: ${best}`, W/2, H/2 + 115);
+
+  ctx.restore();
+}
+
+function drawGameoverScreen() {
+  overlayAlpha = Math.min(overlayAlpha + 0.04, 0.82);
+  ctx.save();
+  ctx.fillStyle = `rgba(8,1,0,${overlayAlpha})`;
+  ctx.fillRect(0, 0, W, H);
+
+  if (overlayAlpha < 0.3) { ctx.restore(); return; }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.font = 'bold 32px sans-serif';
+  ctx.fillStyle = '#ff4010';
+  ctx.shadowColor = 'rgba(255,60,0,0.7)';
+  ctx.shadowBlur = 16;
+  ctx.fillText('GAME OVER', W/2, H/2 - 60);
+  ctx.shadowBlur = 0;
+
+  ctx.font = 'bold 28px monospace';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(score, W/2, H/2 - 10);
+
+  ctx.font = '15px sans-serif';
+  ctx.fillStyle = 'rgba(255,180,80,0.9)';
+  ctx.fillText(`Best: ${best}`, W/2, H/2 + 30);
+
+  if (score >= best && score > 0) {
+    ctx.font = 'bold 14px sans-serif';
+    ctx.fillStyle = '#ffdd00';
+    ctx.fillText('NEW BEST!', W/2, H/2 + 58);
+  }
+
+  const blink = Math.sin(Date.now() * 0.004) * 0.4 + 0.6;
+  ctx.globalAlpha = blink * overlayAlpha / 0.82;
+  ctx.font = 'bold 18px sans-serif';
+  ctx.fillStyle = '#fff';
+  ctx.fillText('TAP TO RETRY', W/2, H/2 + 95);
+
+  ctx.restore();
+}
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+let lastTime = 0;
+function loop(ts) {
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// Init
+initEmbers();
+requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(loop); });
+
+})();
+</script>
+</body>
+</html>
